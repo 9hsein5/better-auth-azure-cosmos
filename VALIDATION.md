@@ -1,5 +1,57 @@
 # Validation Report
 
+## 0.6.1 local verification (2026-12-18)
+
+This is a local candidate, not a publication. The supported peer and Node.js ranges
+are unchanged from 0.6.0. The development stack now uses Better Auth/core/test utilities
+1.7.31, Cosmos SDK 4.10.4, TypeScript 7.1.2 (from 7.0.2), Vitest 5.1.2, tsdown 0.23.10
+and Vite 8.4.4. Node typings remain on the supported Node 22 baseline.
+
+### Adapter and package checks
+
+| Windows ARM64 runtime | Better Auth | Cosmos SDK | Emulator suite |
+| --- | --- | --- | --- |
+| Node 22.24.0, minimum peers | 1.7.17 | 4.10.1 | 604 passed |
+| Node 22.24.0, locked | 1.7.31 | 4.10.4 | 622 passed |
+| Node 24.24.0, locked | 1.7.31 | 4.10.4 | 622 passed |
+| Node 26.15.1, locked | 1.7.31 | 4.10.4 | 622 passed |
+| Node 26.15.1, latest supported peers | 1.7.31 | 4.10.4 | 622 passed |
+
+No tests failed or were skipped. The upstream conformance suites differ between the
+two Better Auth versions. Every job passed typechecking, the build and four package
+checks. Both JavaScript entrypoints and both declarations were byte-identical across
+the five builds. The documented `npm run verify` also passed on Node 24.
+
+- Before the fixes, 11 new adapter cases and both mixed-module package checks failed.
+  Regressions cover retries that preserve concurrent field changes, recheck the original
+  predicate, stay on the same ID and partition, count only successful writes and throw
+  after bounded contention. Missing hash inputs no longer create unroutable documents.
+- A packed consumer using each adapter entrypoint with the opposite Cosmos SDK format
+  encountered 54 actual HTTP 412 responses across the two runs. Each pairing committed
+  six guarded increments, stopped the seventh, preserved six concurrent field updates
+  and produced exactly one winner from 24 concurrent `consumeOne` calls.
+- A downstream application passed the same 233 functional tests on 0.6.0 and the local
+  tarball with Better Auth/passkey 1.7.30 and Cosmos SDK 4.10.4. Only the adapter
+  dependency changed. The candidate's full run passed 236 tests including three
+  additional session lookup checks. The final emulator count was 50,001 synthetic
+  sessions. Application builds and test typechecking also passed.
+- The package contained seven files, no bundled dependencies and ten matching ESM
+  and CommonJS exports. NodeNext consumer types and the Entra quick start passed.
+  npm reported zero known advisories for the development lock and the clean consumer
+  runtime graph. The development install verified 99 signatures and 52 attestations.
+
+### Workflow and environment checks
+
+The pinned Linux vNext emulator (EN20261202) passed Compose startup, readiness and
+teardown. The five matrix runs plus `npm run verify` left zero databases on a fresh
+emulator. The fixture also preserved an existing database inventory and refused an
+unapproved remote endpoint before any test ran. No process-wide TLS override was needed.
+
+Both workflows passed actionlint. The read-only npm version check distinguished
+existing and unpublished versions and stopped on missing, malformed or unavailable
+metadata. No hosted workflow or publish command was triggered. Emulator tests do not
+certify Azure RU costs, throttling, indexing, deployment permissions or failover.
+
 ## 0.6.0 release verification (2026-11-05)
 
 The previously tested adapter fixes below are prepared as **0.6.0**. The minor version
@@ -30,7 +82,7 @@ point-read paths still report 404. The regression now checks the exact two query
 shapes, still requires a genuine SDK error and retains the strict 404 point-read check.
 No adapter implementation or successful-result fallback was changed.
 
-## Current working tree: dependency and correctness update
+## Historical 0.6.0 development validation
 
 Date: 2026-11-04. These results cover the updated working tree, not a published release.
 The tested working-tree package version was `0.5.1`; the later 0.6.0 preparation is

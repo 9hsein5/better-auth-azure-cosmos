@@ -1,23 +1,23 @@
 import { randomUUID } from "node:crypto";
-import { CosmosClient, ErrorResponse } from "@azure/cosmos";
+import { ErrorResponse } from "@azure/cosmos";
 import type { Database } from "@azure/cosmos";
 import type { BetterAuthOptions } from "better-auth";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 import { cosmosAdapter, ensureAuthContainers } from "../src/index";
 import type { CosmosLayoutOptions } from "../src/layout";
+import { useTestDatabase } from "./cosmos";
 
-const EMULATOR_ENDPOINT = "https://localhost:8081";
-const EMULATOR_KEY =
-	"C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
-const endpoint = process.env.COSMOS_ENDPOINT ?? EMULATOR_ENDPOINT;
-if (endpoint === EMULATOR_ENDPOINT) {
-	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
-const client = new CosmosClient({ endpoint, key: process.env.COSMOS_KEY ?? EMULATOR_KEY });
-const databaseId = `contract-regressions-${randomUUID()}`;
-let database: Database;
+const database = useTestDatabase("contract-regressions");
 type Adapter = ReturnType<ReturnType<typeof cosmosAdapter>>;
+
+const hashedLayout: CosmosLayoutOptions = {
+	kind: "container-per-model",
+	containerName: (model) => `regression_hashed_${model}`,
+	sessionPartition: "tokenHash",
+	accountPartition: "accountKey",
+	rateLimitPartition: "key",
+};
 
 const layouts: { name: string; layout: CosmosLayoutOptions }[] = [
 	{ name: "single", layout: { kind: "single-container", containerName: "regression_single" } },
@@ -25,16 +25,7 @@ const layouts: { name: string; layout: CosmosLayoutOptions }[] = [
 		name: "id",
 		layout: { kind: "container-per-model", containerName: (model) => `regression_id_${model}` },
 	},
-	{
-		name: "hashed",
-		layout: {
-			kind: "container-per-model",
-			containerName: (model) => `regression_hashed_${model}`,
-			sessionPartition: "tokenHash",
-			accountPartition: "accountKey",
-			rateLimitPartition: "key",
-		},
-	},
+	{ name: "hashed", layout: hashedLayout },
 ];
 const options: BetterAuthOptions = {
 	rateLimit: { storage: "database" },
@@ -84,8 +75,8 @@ function bound(target: object, key: string | symbol): unknown {
 	return typeof value === "function" ? value.bind(target) : value;
 }
 
-// Interleave a real write after selection but immediately before the conditional delete.
-function beforeDelete(database: Database, hook: (id: string) => Promise<void>, repeat = false): Database {
+// Interleave a real write after selection but immediately before the conditional mutation.
+function beforeWrite(database: Database, hook: (id: string) => Promise<void>, repeat = false): Database {
 	let intercepted = false;
 	return new Proxy(database, {
 		get(target, key) {
@@ -99,13 +90,15 @@ function beforeDelete(database: Database, hook: (id: string) => Promise<void>, r
 							const item = container.item(...args);
 							return new Proxy(item, {
 								get(itemTarget, itemKey) {
-									if (itemKey !== "delete") return bound(itemTarget, itemKey);
-									return async (...deleteArgs: Parameters<typeof item.delete>) => {
+									if (itemKey !== "delete" && itemKey !== "replace" && itemKey !== "patch") {
+										return bound(itemTarget, itemKey);
+									}
+									return async (...writeArgs: unknown[]) => {
 										if (repeat || !intercepted) {
 											intercepted = true;
 											await hook(args[0]);
 										}
-										return item.delete(...deleteArgs);
+										return Reflect.apply(itemTarget[itemKey], itemTarget, writeArgs);
 									};
 								},
 							});
@@ -118,20 +111,11 @@ function beforeDelete(database: Database, hook: (id: string) => Promise<void>, r
 }
 
 beforeAll(async () => {
-	database = (await client.databases.createIfNotExists({ id: databaseId })).database;
 	for (const { layout } of layouts) {
 		await ensureAuthContainers(database, {
 			layout,
 			models: ["user", "session", "account", "verification", "rateLimit", "profiles"],
 		});
-	}
-});
-
-afterAll(async () => {
-	try {
-		if (database) await database.delete();
-	} finally {
-		client.dispose();
 	}
 });
 
@@ -248,12 +232,43 @@ describe.each(layouts)("$name adapter regressions", ({ layout }) => {
 		expect(users[0]).toMatchObject(expected);
 	});
 
+	it.each(["update", "updateMany"] as const)(
+		"%s merges a concurrent field change but does not overwrite a failed guard",
+		async (method) => {
+			const a = adapter();
+			const { id } = await seed(a);
+			const byId = [{ field: "id", value: id }];
+			const change = async (attempts: number) => {
+				await a.update({ model: "user", where: byId, update: { attempts } });
+			};
+			const writer = (attempts: number) =>
+				cosmosAdapter(beforeWrite(database, () => change(attempts)), { layout })(options);
+			const request = {
+				model: "user",
+				where: [...byId, { field: "attempts", operator: "lt" as const, value: 2 }],
+				update: { name: "merged" },
+			};
+			const updated = await writer(1)[method](request);
+			if (method === "updateMany") expect(updated).toBe(1);
+			else expect(updated).toMatchObject({ id, name: "merged", attempts: 1 });
+			expect(await a.findOne({ model: "user", where: byId })).toMatchObject({
+				name: "merged", attempts: 1,
+			});
+
+			const skipped = await writer(2)[method]({ ...request, update: { name: "stale" } });
+			expect(skipped).toBe(method === "updateMany" ? 0 : null);
+			expect(await a.findOne({ model: "user", where: byId })).toMatchObject({
+				name: "merged", attempts: 2,
+			});
+		},
+	);
+
 	it.each(["delete", "deleteMany"] as const)(
 		"%s preserves a row whose predicate stopped matching",
 		async (method) => {
 			const a = adapter();
 			const created = await seed(a, { name: "delete-me" });
-			const racing = cosmosAdapter(beforeDelete(database, async () => {
+			const racing = cosmosAdapter(beforeWrite(database, async () => {
 				await a.update({
 					model: "user",
 					where: [{ field: "id", value: created.id }],
@@ -276,7 +291,7 @@ describe.each(layouts)("$name adapter regressions", ({ layout }) => {
 			const a = adapter();
 			const created = await seed(a);
 			const where = [{ field: "id", value: created.id }];
-			const racing = cosmosAdapter(beforeDelete(database, async () => {
+			const racing = cosmosAdapter(beforeWrite(database, async () => {
 				await a.update({ model: "user", where, update: { name: "concurrently-updated" } });
 			}), { layout })(options);
 			const result = await racing[method]({ model: "user", where });
@@ -336,7 +351,40 @@ describe.each(layouts.filter(({ name }) => name !== "hashed"))(
 	},
 );
 
-describe("conditional delete failure handling", () => {
+describe("hashed partitions", () => {
+	it.each(["account", "session", "rateLimit"])("refuses to create %s without a routing key", async (model) => {
+		const a = cosmosAdapter(database, { layout: hashedLayout })(options);
+		const id = randomUUID();
+		await expect(a.create({ model, data: { id }, forceAllowId: true })).rejects.toThrow(/partition/iu);
+		expect(await a.count({ model, where: [{ field: "id", value: id }] })).toBe(0);
+	});
+
+	it.each(["update", "delete", "incrementOne"] as const)(
+		"%s cannot retry against a different partition with the same id",
+		async (method) => {
+			const a = cosmosAdapter(database, { layout: hashedLayout })(options);
+			const model = "rateLimit";
+			const id = randomUUID();
+			const first = randomUUID();
+			const other = randomUUID();
+			const create = (key: string) => a.create({
+				model, data: { id, key, count: 0, lastRequest: Date.now() }, forceAllowId: true,
+			});
+			await create(first);
+			const racing = cosmosAdapter(beforeWrite(database, async () => {
+				await a.update({ model, where: [{ field: "key", value: first }], update: { count: 1 } });
+				await create(other);
+			}), { layout: hashedLayout })(options);
+			const where = [{ field: "id", value: id }, { field: "count", value: 0 }];
+			const request = { model, where, update: { count: 2 }, increment: { count: 1 } };
+			await racing[method](request);
+			expect(await a.findOne({ model, where: [{ field: "key", value: other }] }))
+				.toMatchObject({ id, count: 0 });
+		},
+	);
+});
+
+describe("conditional mutation failure handling", () => {
 	const layout = { kind: "container-per-model", containerName: (model: string) => `regression_id_${model}` } as const;
 
 	it("does not switch to another matching row after the selected row stops matching", async () => {
@@ -344,7 +392,7 @@ describe("conditional delete failure handling", () => {
 		const name = randomUUID();
 		const first = await seed(a, { name });
 		const second = await seed(a, { name });
-		const racing = cosmosAdapter(beforeDelete(database, async (id) => {
+		const racing = cosmosAdapter(beforeWrite(database, async (id) => {
 			await a.update({
 				model: "user",
 				where: [{ field: "id", value: id }],
@@ -360,16 +408,17 @@ describe("conditional delete failure handling", () => {
 		expect(await a.count({ model: "user", where: [{ field: "name", value: name }] })).toBe(1);
 	});
 
-	it.each(["delete", "deleteMany"] as const)("%s throws after bounded contention", async (method) => {
+	it.each(["delete", "deleteMany", "update", "updateMany"] as const)("%s throws after bounded contention", async (method) => {
 		const a = cosmosAdapter(database, { layout })(options);
 		const created = await seed(a);
 		const where = [{ field: "id", value: created.id }];
 		let attempts = 0;
-		const racing = cosmosAdapter(beforeDelete(database, async () => {
+		const racing = cosmosAdapter(beforeWrite(database, async () => {
 			attempts += 1;
 			await a.update({ model: "user", where, update: { name: `revision-${attempts}` } });
 		}, true), { layout })(options);
-		await expect(racing[method]({ model: "user", where })).rejects.toThrow(/delete.*concurrent/iu);
+		const request = { model: "user", where, update: { name: "contended" } };
+		await expect(racing[method](request)).rejects.toThrow(/(delete|update).*concurrent/iu);
 		expect(attempts).toBe(16);
 		expect(await a.findOne({ model: "user", where })).not.toBeNull();
 	});
@@ -380,7 +429,7 @@ describe("conditional delete failure handling", () => {
 		const where = [{ field: "id", value: created.id }];
 		const error = new ErrorResponse("unavailable");
 		error.code = 503;
-		const failing = cosmosAdapter(beforeDelete(database, async () => {
+		const failing = cosmosAdapter(beforeWrite(database, async () => {
 			throw error;
 		}), { layout })(options);
 		await expect(failing.deleteMany({ model: "user", where })).rejects.toBe(error);

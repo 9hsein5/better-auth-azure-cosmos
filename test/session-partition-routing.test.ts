@@ -1,10 +1,10 @@
 import { randomUUID, createHash } from "node:crypto";
 
-import { CosmosClient } from "@azure/cosmos";
 import type { Database, FeedOptions, SqlQuerySpec } from "@azure/cosmos";
-import { beforeAll, afterAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 import { cosmosAdapter, ensureAuthContainers, hashSessionToken } from "../src/index";
+import { useTestDatabase } from "./cosmos";
 
 /**
  * Routing evidence for the `/tokenHash` session strategy.
@@ -12,17 +12,7 @@ import { cosmosAdapter, ensureAuthContainers, hashSessionToken } from "../src/in
  * Whether a query was partition-scoped is not observable from its result, so every query is
  * recorded at the Cosmos container boundary along with the options it was issued with.
  */
-const EMULATOR_ENDPOINT = "https://localhost:8081";
-const EMULATOR_KEY =
-	"C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
-
-const endpoint = process.env.COSMOS_ENDPOINT ?? EMULATOR_ENDPOINT;
-const key = process.env.COSMOS_KEY ?? EMULATOR_KEY;
-const databaseId = `session-routing-${randomUUID().slice(0, 8)}`;
-
-if (endpoint === EMULATOR_ENDPOINT) {
-	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
+const database = useTestDatabase("session-routing");
 
 const MODELS = ["user", "session", "account", "verification"];
 const layout = {
@@ -30,8 +20,6 @@ const layout = {
 	sessionPartition: "tokenHash",
 	accountPartition: "accountKey",
 } as const;
-
-const client = new CosmosClient({ endpoint, key });
 
 type QueryRecord = {
 	readonly container: string;
@@ -83,7 +71,6 @@ const sessionQueries = (): QueryRecord[] => queries.filter((record) => record.co
 
 const since = (mark: number): QueryRecord[] => queries.slice(mark).filter((r) => r.container === "session");
 
-let database: Database;
 let adapter: ReturnType<ReturnType<typeof cosmosAdapter>>;
 
 const newSession = async (userId: string) => {
@@ -105,19 +92,13 @@ const newSession = async (userId: string) => {
 
 describe("session /tokenHash partition strategy", () => {
 	beforeAll(async () => {
-		const created = await client.databases.createIfNotExists({ id: databaseId });
-		await ensureAuthContainers(created.database, { layout, models: MODELS });
-		database = recordQueries(client.database(databaseId));
-		adapter = cosmosAdapter(database, { layout })({} as never);
+		await ensureAuthContainers(database, { layout, models: MODELS });
+		adapter = cosmosAdapter(recordQueries(database), { layout })({});
 	}, 120_000);
 
-	afterAll(async () => {
-		await client.database(databaseId).delete();
-	}, 60_000);
-
 	it("creates the session container on /tokenHash and leaves other models on /id", async () => {
-		const session = await client.database(databaseId).container("session").read();
-		const user = await client.database(databaseId).container("user").read();
+		const session = await database.container("session").read();
+		const user = await database.container("user").read();
 		expect(session.resource?.partitionKey?.paths).toStrictEqual(["/tokenHash"]);
 		expect(user.resource?.partitionKey?.paths).toStrictEqual(["/id"]);
 	}, 60_000);
@@ -126,8 +107,7 @@ describe("session /tokenHash partition strategy", () => {
 		const created = await newSession(randomUUID());
 
 		// Raw storage: the derived field is present and correct.
-		const { resources } = await client
-			.database(databaseId)
+		const { resources } = await database
 			.container("session")
 			.items.query<{ token: string; tokenHash: string }>({
 				query: 'SELECT c["token"], c["tokenHash"] FROM c WHERE c.id = @id',
@@ -193,8 +173,7 @@ describe("session /tokenHash partition strategy", () => {
 		}
 
 		// The token is immutable, so refreshing expiry must not move the partition.
-		const { resources } = await client
-			.database(databaseId)
+		const { resources } = await database
 			.container("session")
 			.items.query<{ tokenHash: string }>({
 				query: 'SELECT c["tokenHash"] FROM c WHERE c.id = @id',
@@ -331,8 +310,7 @@ describe("session /tokenHash partition strategy", () => {
 		const expected = hashSessionToken(created.token);
 
 		const storedHash = async (): Promise<string | undefined> => {
-			const { resources } = await client
-				.database(databaseId)
+			const { resources } = await database
 				.container("session")
 				.items.query<{ tokenHash: string }>({
 					query: 'SELECT c["tokenHash"] FROM c WHERE c.id = @id',

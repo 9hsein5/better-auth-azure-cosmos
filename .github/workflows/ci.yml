@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -13,12 +18,16 @@ jobs:
       matrix:
         node: [22, 24, 26]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - if: matrix.node == 24
+        run: npm audit --audit-level=high
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:package
@@ -29,28 +38,40 @@ jobs:
       fail-fast: false
       matrix:
         node: [22, 24, 26]
-    services:
-      cosmos:
-        image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview
-        ports:
-          - 8080:8080
-          - 8081:8081
-        env:
-          PROTOCOL: https
+        peers: [locked]
+        include:
+          - node: 22
+            peers: minimum
+          - node: 26
+            peers: latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
-      - name: Wait for the emulator
+      - if: matrix.peers == 'locked'
+        run: npm ci
+      - name: Exercise ${{ matrix.peers }} supported peers
+        if: matrix.peers != 'locked'
+        shell: bash
         run: |
-          for i in $(seq 1 60); do
-            if curl -fsS http://localhost:8080/ready | jq -e '.ready == true' > /dev/null; then
-              echo "emulator ready"; exit 0
-            fi
-            sleep 5
-          done
-          echo "emulator did not become ready"; exit 1
+          auth=$(jq -er '.peerDependencies["better-auth"]' package.json)
+          cosmos=$(jq -er '.peerDependencies["@azure/cosmos"]' package.json)
+          if [[ "${{ matrix.peers }}" == "minimum" ]]; then
+            auth=${auth#^}
+            cosmos=${cosmos#^}
+          fi
+          npm install --no-save --package-lock=false --ignore-scripts \
+            "better-auth@$auth" "@better-auth/core@$auth" "@better-auth/test-utils@$auth" \
+            "@azure/cosmos@$cosmos"
+          npm run typecheck
+          npm run build
+          npm run test:package
+      - id: emulator
+        run: npm run emulator:up
       - run: npm test
+      - if: always() && steps.emulator.outcome != 'skipped'
+        run: npm run emulator:down

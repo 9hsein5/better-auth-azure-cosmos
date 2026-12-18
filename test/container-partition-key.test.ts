@@ -1,64 +1,33 @@
 import { randomUUID } from "node:crypto";
 
-import { CosmosClient, ErrorResponse } from "@azure/cosmos";
+import { ErrorResponse } from "@azure/cosmos";
 import type { Database } from "@azure/cosmos";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { ensureAuthContainers } from "../src/index";
+import { createTestDatabase } from "./cosmos";
 
 /**
  * A partition key cannot be changed after a container is created, so adopting the session strategy
  * against an existing `/id` container would silently route every write to the wrong key. Bootstrap
  * must refuse rather than hand back the incompatible container.
  */
-const EMULATOR_ENDPOINT = "https://localhost:8081";
-const EMULATOR_KEY =
-	"C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
-
-const endpoint = process.env.COSMOS_ENDPOINT ?? EMULATOR_ENDPOINT;
-const key = process.env.COSMOS_KEY ?? EMULATOR_KEY;
-
-if (endpoint === EMULATOR_ENDPOINT) {
-	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
-
-const client = new CosmosClient({ endpoint, key });
-const databases: string[] = [];
-
 const tokenHashLayout = { kind: "container-per-model", sessionPartition: "tokenHash" } as const;
 const idLayout = { kind: "container-per-model" } as const;
 const accountKeyLayout = { kind: "container-per-model", accountPartition: "accountKey" } as const;
 
-async function freshDatabase() {
-	const id = `pk-guard-${randomUUID().slice(0, 8)}`;
-	databases.push(id);
-	const { database } = await client.databases.createIfNotExists({ id });
-	return database;
-}
+const freshDatabase = () => createTestDatabase(`pk-guard-${randomUUID()}`);
 
-const sessionPaths = async (databaseId: string): Promise<string[] | undefined> => {
-	const { resource } = await client.database(databaseId).container("session").read();
+const sessionPaths = async (database: Database): Promise<string[] | undefined> => {
+	const { resource } = await database.container("session").read();
 	return resource?.partitionKey?.paths;
 };
 
 describe("session container partition-key validation", () => {
-	beforeAll(() => {
-		expect(endpoint).toBeTruthy();
-	});
-
-	afterAll(async () => {
-		for (const id of databases) {
-			await client
-				.database(id)
-				.delete()
-				.catch(() => undefined);
-		}
-	}, 120_000);
-
 	it("creates the session container on /tokenHash when none exists", async () => {
 		const database = await freshDatabase();
 		await ensureAuthContainers(database, { layout: tokenHashLayout, models: ["session"] });
-		expect(await sessionPaths(database.id)).toStrictEqual(["/tokenHash"]);
+		expect(await sessionPaths(database)).toStrictEqual(["/tokenHash"]);
 	}, 120_000);
 
 	it("is idempotent against an existing /tokenHash container", async () => {
@@ -67,7 +36,7 @@ describe("session container partition-key validation", () => {
 		await expect(
 			ensureAuthContainers(database, { layout: tokenHashLayout, models: ["session"] }),
 		).resolves.toStrictEqual(["session"]);
-		expect(await sessionPaths(database.id)).toStrictEqual(["/tokenHash"]);
+		expect(await sessionPaths(database)).toStrictEqual(["/tokenHash"]);
 	}, 120_000);
 
 	it("refuses an existing /id session container instead of returning it", async () => {
@@ -79,7 +48,7 @@ describe("session container partition-key validation", () => {
 		).rejects.toThrow(/partition key/iu);
 
 		// The existing container is left exactly as it was; nothing is mutated or recreated.
-		expect(await sessionPaths(database.id)).toStrictEqual(["/id"]);
+		expect(await sessionPaths(database)).toStrictEqual(["/id"]);
 	}, 120_000);
 
 	it("refuses an existing container partitioned on something unexpected", async () => {
@@ -92,13 +61,13 @@ describe("session container partition-key validation", () => {
 		await expect(
 			ensureAuthContainers(database, { layout: tokenHashLayout, models: ["session"] }),
 		).rejects.toThrow(/partition key/iu);
-		expect(await sessionPaths(database.id)).toStrictEqual(["/userId"]);
+		expect(await sessionPaths(database)).toStrictEqual(["/userId"]);
 	}, 120_000);
 
 	it("still expects /id for the default configuration", async () => {
 		const database = await freshDatabase();
 		await ensureAuthContainers(database, { layout: idLayout, models: ["session", "user"] });
-		expect(await sessionPaths(database.id)).toStrictEqual(["/id"]);
+		expect(await sessionPaths(database)).toStrictEqual(["/id"]);
 
 		// And the default refuses a container someone created on /tokenHash.
 		const other = await freshDatabase();
@@ -116,15 +85,15 @@ describe("session container partition-key validation", () => {
  * right partition key therefore cannot be accepted on that basis alone.
  */
 describe("account container unique-key validation", () => {
-	const accountUniqueKeys = async (databaseId: string): Promise<string[][]> => {
-		const { resource } = await client.database(databaseId).container("account").read();
+	const accountUniqueKeys = async (database: Database): Promise<string[][]> => {
+		const { resource } = await database.container("account").read();
 		return (resource?.uniqueKeyPolicy?.uniqueKeys ?? []).map((key) => key.paths ?? []);
 	};
 
 	it("creates the account container with the policy the constraint depends on", async () => {
 		const database = await freshDatabase();
 		await ensureAuthContainers(database, { layout: accountKeyLayout, models: ["account"] });
-		expect(await accountUniqueKeys(database.id)).toStrictEqual([["/providerId", "/accountId"]]);
+		expect(await accountUniqueKeys(database)).toStrictEqual([["/providerId", "/accountId"]]);
 	}, 120_000);
 
 	it("is idempotent against an account container that already carries the policy", async () => {
@@ -146,7 +115,7 @@ describe("account container unique-key validation", () => {
 		await expect(
 			ensureAuthContainers(database, { layout: accountKeyLayout, models: ["account"] }),
 		).rejects.toThrow(/unique key/iu);
-		expect(await accountUniqueKeys(database.id)).toStrictEqual([]);
+		expect(await accountUniqueKeys(database)).toStrictEqual([]);
 	}, 120_000);
 
 	it("refuses an account container whose unique key policy constrains the wrong fields", async () => {
@@ -176,7 +145,7 @@ describe("account container unique-key validation", () => {
 			ensureAuthContainers(database, { layout: accountKeyLayout, models: ["account"] }),
 		).rejects.toThrow(/unique key/iu);
 		// Refused, not repaired: the policy is immutable, so the old container is left as it was.
-		expect(await accountUniqueKeys(database.id)).toStrictEqual([["/issuer", "/accountId"]]);
+		expect(await accountUniqueKeys(database)).toStrictEqual([["/issuer", "/accountId"]]);
 	}, 120_000);
 
 	it("validates the winning container after a concurrent create reports conflict", async () => {

@@ -1,22 +1,11 @@
 import { randomUUID } from "node:crypto";
 
-import { CosmosClient, ErrorResponse } from "@azure/cosmos";
+import { ErrorResponse } from "@azure/cosmos";
 import type { Database } from "@azure/cosmos";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { cosmosAdapter, ensureAuthContainers } from "../src/index";
-
-const EMULATOR_ENDPOINT = "https://localhost:8081";
-const EMULATOR_KEY =
-	"C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
-
-const endpoint = process.env.COSMOS_ENDPOINT ?? EMULATOR_ENDPOINT;
-const key = process.env.COSMOS_KEY ?? EMULATOR_KEY;
-const databaseId = `increment-${randomUUID().slice(0, 8)}`;
-
-if (endpoint === EMULATOR_ENDPOINT) {
-	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
+import { useTestDatabase } from "./cosmos";
 
 const MODELS = ["user", "session", "account", "verification", "rateLimit"];
 const layout = {
@@ -26,8 +15,7 @@ const layout = {
 	rateLimitPartition: "key",
 } as const;
 
-const client = new CosmosClient({ endpoint, key });
-let database: Database;
+const database = useTestDatabase("increment");
 let adapter: ReturnType<ReturnType<typeof cosmosAdapter>>;
 
 const seed = async (fields: Record<string, unknown>) => {
@@ -41,14 +29,12 @@ const seed = async (fields: Record<string, unknown>) => {
 };
 
 const readCount = async (id: string): Promise<unknown> => {
-	const { resource } = await client.database(databaseId).container("user").item(id, id).read();
+	const { resource } = await database.container("user").item(id, id).read();
 	return resource?.attempts;
 };
 
 describe("incrementOne", () => {
 	beforeAll(async () => {
-		const created = await client.databases.createIfNotExists({ id: databaseId });
-		database = created.database;
 		await ensureAuthContainers(database, { layout, models: MODELS });
 		// `attempts` must exist in the schema for `getFieldName` to resolve it.
 		adapter = cosmosAdapter(database, { layout })({
@@ -56,13 +42,6 @@ describe("incrementOne", () => {
 			rateLimit: { storage: "database" },
 		} as never);
 	}, 120_000);
-
-	afterAll(async () => {
-		await client
-			.database(databaseId)
-			.delete()
-			.catch(() => undefined);
-	}, 60_000);
 
 	it("increments an existing counter and returns the updated row", async () => {
 		const id = await seed({ attempts: 5 });

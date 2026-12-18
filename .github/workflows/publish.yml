@@ -5,6 +5,9 @@ on:
     types: [published]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -12,32 +15,21 @@ jobs:
       fail-fast: false
       matrix:
         node: [22, 24, 26]
-    services:
-      cosmos:
-        image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview
-        ports:
-          - 8080:8080
-          - 8081:8081
-        env:
-          PROTOCOL: https
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - name: Wait for the emulator
-        run: |
-          for i in $(seq 1 60); do
-            if curl -fsS http://localhost:8080/ready | jq -e '.ready == true' > /dev/null; then
-              echo "emulator ready"; exit 0
-            fi
-            sleep 5
-          done
-          echo "emulator did not become ready"; exit 1
+      - id: emulator
+        run: npm run emulator:up
       - run: npm test
+      - if: always() && steps.emulator.outcome != 'skipped'
+        run: npm run emulator:down
 
   publish:
     needs: test
@@ -47,13 +39,16 @@ jobs:
       # Required for npm trusted publishing and provenance.
       id-token: write
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24.22.2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - run: npm ci
+      - run: npm audit --audit-level=high
       - run: npm run build
       - run: npm run test:package
       - name: Check whether this version is already published
@@ -62,12 +57,16 @@ jobs:
         run: |
           package_name=$(node -p "require('./package.json').name")
           package_version=$(node -p "require('./package.json').version")
-          if npm view "$package_name@$package_version" version --registry=https://registry.npmjs.org > /dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
+          versions=$(npm view "$package_name" versions --json --registry=https://registry.npmjs.org)
+          published=$(jq -ers --arg v "$package_version" '
+            if length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+            then (.[0] | index($v) != null | tostring)
+            else error("Expected a nonempty list of npm versions") end
+          ' <<< "$versions")
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+          if [[ "$published" == "true" ]]; then
             echo "$package_name@$package_version is already published; skipping npm publish."
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Publish to npm
-        if: steps.npm_version.outputs.published != 'true'
+        if: steps.npm_version.outputs.published == 'false'
         run: npm publish --provenance --access public

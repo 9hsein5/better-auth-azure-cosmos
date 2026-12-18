@@ -7,8 +7,7 @@ import type { AuthDocument } from "./document";
  * session container partitioned by `/id` forces that lookup to run without a partition key. This
  * module derives a partition key from the token instead.
  *
- * The raw token is a bearer credential and never becomes partition-key material: only its SHA-256
- * digest is stored and routed on.
+ * The document retains the bearer token. Only its SHA-256 digest becomes partition-key material.
  */
 export const SESSION_MODEL = "session";
 export const SESSION_TOKEN_FIELD = "token";
@@ -34,20 +33,13 @@ export function sessionTokenHashOf(document: AuthDocument): string | null {
   return typeof token === "string" ? hashSessionToken(token) : null;
 }
 
-/**
- * The hash a session should carry. The token is the source of truth, so a stored hash is trusted
- * only when the document does not carry the token it was derived from.
- */
-export function deriveSessionTokenHash(document: AuthDocument): string | null {
-  const token = document[SESSION_TOKEN_FIELD];
-  if (typeof token === "string") {
-    return hashSessionToken(token);
-  }
-	if (SESSION_TOKEN_FIELD in document) {
+/** Writes must derive the partition from the source fields, never from a supplied hash. */
+export function deriveSessionTokenHash(document: AuthDocument): string {
+	const token = document[SESSION_TOKEN_FIELD];
+	if (typeof token !== "string") {
 		throw new Error("The session partition requires a string token.");
 	}
-  const stored = document[SESSION_TOKEN_HASH_FIELD];
-  return typeof stored === "string" && stored.length > 0 ? stored : null;
+	return hashSessionToken(token);
 }
 
 export const RATE_LIMIT_MODEL = "rateLimit";
@@ -70,16 +62,12 @@ export function rateLimitKeyHashOf(document: AuthDocument): string | null {
 	return typeof key === "string" ? hashRateLimitKey(key) : null;
 }
 
-export function deriveRateLimitKeyHash(document: AuthDocument): string | null {
+export function deriveRateLimitKeyHash(document: AuthDocument): string {
 	const key = document[RATE_LIMIT_KEY_FIELD];
-	if (typeof key === "string") {
-		return hashRateLimitKey(key);
-	}
-	if (RATE_LIMIT_KEY_FIELD in document) {
+	if (typeof key !== "string") {
 		throw new Error("The rateLimit partition requires a string key.");
 	}
-	const stored = document[RATE_LIMIT_KEY_HASH_FIELD];
-	return typeof stored === "string" && stored.length > 0 ? stored : null;
+	return hashRateLimitKey(key);
 }
 
 /**
@@ -112,21 +100,11 @@ export function accountKeyHashOf(document: AuthDocument): string | null {
 		: null;
 }
 
-/**
- * The hash an account should carry. The identity pair is the source of truth, so a stored hash is
- * trusted only when the document does not carry the fields it was derived from. This is what lets
- * an update that changes the pair be refused instead of written under the old partition, and what
- * re-stamps a document imported with a hash from an older layout.
- */
-export function deriveAccountKeyHash(document: AuthDocument): string | null {
+export function deriveAccountKeyHash(document: AuthDocument): string {
 	const providerId = document[ACCOUNT_PROVIDER_ID_FIELD];
 	const accountId = document[ACCOUNT_ID_FIELD];
-	if (typeof providerId === "string" && typeof accountId === "string") {
-		return hashAccountKey(providerId, accountId);
-	}
-	if (ACCOUNT_PROVIDER_ID_FIELD in document || ACCOUNT_ID_FIELD in document) {
+	if (typeof providerId !== "string" || typeof accountId !== "string") {
 		throw new Error("The account partition requires string providerId and accountId fields.");
 	}
-	const stored = document[ACCOUNT_KEY_HASH_FIELD];
-	return typeof stored === "string" && stored.length > 0 ? stored : null;
+	return hashAccountKey(providerId, accountId);
 }

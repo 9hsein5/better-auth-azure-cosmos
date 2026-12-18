@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { CosmosClient } from "@azure/cosmos";
 import type { Database, FeedOptions, SqlQuerySpec } from "@azure/cosmos";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 import { cosmosAdapter, ensureAuthContainers, hashAccountKey } from "../src/index";
+import { useTestDatabase } from "./cosmos";
 
 /**
  * Routing and enforcement evidence for the `/accountKeyHash` account strategy.
@@ -12,22 +12,10 @@ import { cosmosAdapter, ensureAuthContainers, hashAccountKey } from "../src/inde
  * Whether a query was partition-scoped is not observable from its result, so every query is
  * recorded at the Cosmos container boundary along with the options it was issued with.
  */
-const EMULATOR_ENDPOINT = "https://localhost:8081";
-const EMULATOR_KEY =
-	"C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
-
-const endpoint = process.env.COSMOS_ENDPOINT ?? EMULATOR_ENDPOINT;
-const key = process.env.COSMOS_KEY ?? EMULATOR_KEY;
-const databaseId = `account-routing-${randomUUID().slice(0, 8)}`;
-
-if (endpoint === EMULATOR_ENDPOINT) {
-	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
+const source = useTestDatabase("account-routing");
 
 const MODELS = ["user", "account"];
 const layout = { kind: "container-per-model", accountPartition: "accountKey" } as const;
-
-const client = new CosmosClient({ endpoint, key });
 
 type QueryRecord = {
 	readonly container: string;
@@ -106,15 +94,10 @@ const identityWhere = (providerId: string, accountId: string) =>
 
 describe("account /accountKeyHash partition strategy", () => {
 	beforeAll(async () => {
-		const created = await client.databases.createIfNotExists({ id: databaseId });
-		await ensureAuthContainers(created.database, { layout, models: MODELS });
-		database = recordQueries(client.database(databaseId));
-		adapter = cosmosAdapter(database, { layout })({} as never);
+		await ensureAuthContainers(source, { layout, models: MODELS });
+		database = recordQueries(source);
+		adapter = cosmosAdapter(database, { layout })({});
 	}, 120_000);
-
-	afterAll(async () => {
-		await client.database(databaseId).delete();
-	}, 60_000);
 
 	it("stamps the stored hash from the identity pair and hides it from results", async () => {
 		const providerId = `provider-${randomUUID().slice(0, 8)}`;
@@ -129,8 +112,7 @@ describe("account /accountKeyHash partition strategy", () => {
 			.digest("hex");
 		expect(hashAccountKey(providerId, accountId)).toBe(expected);
 
-		const { resource } = await client
-			.database(databaseId)
+		const { resource } = await source
 			.container("account")
 			.item(created.id, expected)
 			.read<Record<string, unknown>>();

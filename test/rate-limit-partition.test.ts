@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import { CosmosClient } from "@azure/cosmos";
-import type { Database } from "@azure/cosmos";
 import { betterAuth } from "better-auth";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 import { cosmosAdapter, ensureAuthContainers, hashRateLimitKey } from "../src/index";
+import { useTestDatabase } from "./cosmos";
 
 /**
  * Better Auth declares `rateLimit.key` unique and recovers from a rejected create by re-reading
@@ -14,17 +13,7 @@ import { cosmosAdapter, ensureAuthContainers, hashRateLimitKey } from "../src/in
  * producing 12 rows against a limit of 3. Partitioning on `/keyHash` is what makes the constraint
  * enforceable, and therefore what makes that recovery path reachable.
  */
-const EMULATOR_ENDPOINT = "https://localhost:8081";
-const EMULATOR_KEY =
-	"C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
-
-const endpoint = process.env.COSMOS_ENDPOINT ?? EMULATOR_ENDPOINT;
-const key = process.env.COSMOS_KEY ?? EMULATOR_KEY;
-const databaseId = `ratelimit-${randomUUID().slice(0, 8)}`;
-
-if (endpoint === EMULATOR_ENDPOINT) {
-	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
+const database = useTestDatabase("ratelimit");
 
 const MODELS = ["user", "session", "account", "verification", "rateLimit"];
 const layout = {
@@ -32,9 +21,6 @@ const layout = {
 	sessionPartition: "tokenHash",
 	rateLimitPartition: "key",
 } as const;
-
-const client = new CosmosClient({ endpoint, key });
-let database: Database;
 
 const seedRow = async (limiterKey: string) =>
 	database.container("rateLimit").items.create({
@@ -47,17 +33,8 @@ const seedRow = async (limiterKey: string) =>
 
 describe("rateLimit on /keyHash", () => {
 	beforeAll(async () => {
-		const created = await client.databases.createIfNotExists({ id: databaseId });
-		database = created.database;
 		await ensureAuthContainers(database, { layout, models: MODELS });
 	}, 120_000);
-
-	afterAll(async () => {
-		await client
-			.database(databaseId)
-			.delete()
-			.catch(() => undefined);
-	}, 60_000);
 
 	it("creates the container with the key as its unique key", async () => {
 		const { resource } = await database.container("rateLimit").read();

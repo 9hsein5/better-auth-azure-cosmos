@@ -1,5 +1,5 @@
 import type { Database, PartitionKeyDefinition } from "@azure/cosmos";
-import { ErrorResponse } from "@azure/cosmos";
+import { isCosmosStatus } from "./errors";
 import { resolveLayout, type CosmosLayoutOptions } from "./layout";
 
 const CONFLICT = 409;
@@ -31,7 +31,7 @@ async function ensureContainer(
 		existing = resource?.partitionKey;
 		existingUniqueKeys = resource?.uniqueKeyPolicy?.uniqueKeys?.map((k) => (k.paths ?? []).join(","));
 	} catch (error) {
-		if (error instanceof ErrorResponse && error.code === CONFLICT) {
+		if (isCosmosStatus(error, CONFLICT)) {
 			const { resource } = await database.container(id).read();
 			existing = resource?.partitionKey;
 			existingUniqueKeys = resource?.uniqueKeyPolicy?.uniqueKeys?.map((key) =>
@@ -75,8 +75,8 @@ function assertUniqueKeys(
 /**
  * Creates the containers the adapter expects.
  *
- * A partition key cannot be changed after a container is created, so run this
- * once against a new database rather than creating containers by hand.
+ * Run at setup time against an existing database. With Entra data-plane access,
+ * provision missing containers through Azure Resource Manager first.
  */
 export async function ensureAuthContainers(
 	database: Database,

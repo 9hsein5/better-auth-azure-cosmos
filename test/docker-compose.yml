@@ -1,11 +1,11 @@
+name: better-auth-azure-cosmos-tests
+
 services:
   cosmos:
-    # vnext-preview is the Linux emulator build that supports hierarchical
-    # partition keys, which the single-container layout depends on.
-    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview
-    container_name: better-auth-cosmos-emulator
+    # Pin the multi-architecture vNext image used locally and in both workflows.
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview@sha256:84c17aaea89478e4bad9a6136ef3980952c4e19d482d82306c8d756127082c37
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       PROTOCOL: https
     healthcheck:

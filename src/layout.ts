@@ -281,18 +281,15 @@ export function resolveLayout(
 			},
 			stamp: (model, data) => {
 				if (isHashedAccount(model)) {
-					const hash = deriveAccountKeyHash(data);
-					return hash === null ? {} : { [ACCOUNT_KEY_HASH_FIELD]: hash };
+					return { [ACCOUNT_KEY_HASH_FIELD]: deriveAccountKeyHash(data) };
 				}
 				if (isHashedRateLimit(model)) {
-					const hash = deriveRateLimitKeyHash(data);
-					return hash === null ? {} : { [RATE_LIMIT_KEY_HASH_FIELD]: hash };
+					return { [RATE_LIMIT_KEY_HASH_FIELD]: deriveRateLimitKeyHash(data) };
 				}
-				if (!isHashedSession(model)) {
-					return {};
+				if (isHashedSession(model)) {
+					return { [SESSION_TOKEN_HASH_FIELD]: deriveSessionTokenHash(data) };
 				}
-				const hash = deriveSessionTokenHash(data);
-				return hash === null ? {} : { [SESSION_TOKEN_HASH_FIELD]: hash };
+				return {};
 			},
 			scopesOf: (model, where) => {
 				if (isHashedSession(model)) {

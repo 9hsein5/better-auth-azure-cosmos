@@ -6,7 +6,6 @@ import type {
 	SqlParameter,
 	SqlQuerySpec,
 } from "@azure/cosmos";
-import { ErrorResponse } from "@azure/cosmos";
 import type { BetterAuthOptions } from "better-auth";
 import { createAdapterFactory } from "better-auth/adapters";
 import type {
@@ -21,6 +20,7 @@ import {
 	type AuthFieldValue,
 	type StoredAuthDocument,
 } from "./document";
+import { isCosmosStatus } from "./errors";
 import {
 	ACCOUNT_KEY_FIELDS,
 	reservedFieldsForModel,
@@ -76,10 +76,6 @@ function projectDocument(
 	}
 	const allowed = new Set([...select, ...keep]);
 	return Object.fromEntries(Object.entries(document).filter(([key]) => allowed.has(key)));
-}
-
-function isStatus(error: unknown, status: number): boolean {
-	return error instanceof ErrorResponse && error.code === status;
 }
 
 function samePartition(a: PartitionKey, b: PartitionKey): boolean {
@@ -170,9 +166,9 @@ async function queryDocuments(
 	layout: CosmosLayout,
 	model: string,
 	shape: QueryShape,
+	scopes = layout.scopesOf(model, shape.where),
 ): Promise<StoredAuthDocument[]> {
 	const spec = buildQuery(layout, model, shape);
-	const scopes = layout.scopesOf(model, shape.where);
 
 	// Paging has no defined order across partitions, so a multi-partition fan-out cannot honour it;
 	// such a query is left unscoped rather than answered from an arbitrary slice of each partition.
@@ -258,12 +254,13 @@ async function readOne(
 	layout: CosmosLayout,
 	model: string,
 	where: readonly CleanedWhere[],
+	selected?: StoredAuthDocument,
 ): Promise<StoredAuthDocument | null> {
-	const id = layout.addressableById(model) ? pointReadId(where) : null;
+	const id = selected || layout.addressableById(model) ? pointReadId(where) : null;
 	if (id !== null) {
 		const container = layout.container(model);
 		const response = await container
-			.item(id, layout.partitionKeyOf(model, { id }))
+			.item(id, layout.partitionKeyOf(model, selected ?? { id }))
 			.read<StoredAuthDocument>();
 		if (response.resource) {
 			return response.resource;
@@ -276,48 +273,57 @@ async function readOne(
 		return null;
 	}
 
+	// A retry must re-evaluate every guard, but an id is unique only within its partition.
+	const guardedWhere: readonly CleanedWhere[] = selected ? [
+		...where,
+		{ field: "id", value: selected.id, operator: "eq", connector: "AND", mode: "sensitive" },
+	] : where;
 	const documents = await queryDocuments(
 		layout,
 		model,
-		{ where, limit: 1 },
+		{ where: guardedWhere, limit: 1 },
+		selected && [layout.partitionKeyOf(model, selected)],
 	);
 	return documents[0] ?? null;
 }
 
-async function deleteDocument(
+async function mutateDocument<T>(
 	layout: CosmosLayout,
 	model: string,
 	where: readonly CleanedWhere[],
 	stored: StoredAuthDocument,
-): Promise<boolean> {
-	const guardedWhere: readonly CleanedWhere[] = pointReadId(where) === stored.id ? where : [
-		...where,
-		{ field: "id", value: stored.id, operator: "eq", connector: "AND", mode: "sensitive" },
-	];
-	let current: StoredAuthDocument | null = stored;
+	mutation: { type: "delete" } | { type: "update"; data: T },
+): Promise<StoredAuthDocument | null> {
+	const item = layout.container(model).item(stored.id, layout.partitionKeyOf(model, stored));
 	for (let attempt = 0; attempt < MAX_MUTATION_ATTEMPTS; attempt += 1) {
-		if (attempt > 0) {
-			current = await readOne(layout, model, guardedWhere);
-		}
+		const current = attempt === 0 ? stored : await readOne(layout, model, where, stored);
 		if (current === null) {
-			return false;
+			return null;
 		}
+		const options = { accessCondition: { type: "IfMatch", condition: current._etag } };
 		try {
-			await layout
-				.container(model)
-				.item(current.id, layout.partitionKeyOf(model, current))
-				.delete({ accessCondition: { type: "IfMatch", condition: current._etag } });
-			return true;
-		} catch (error) {
-			if (isStatus(error, NOT_FOUND)) {
-				return false;
+			if (mutation.type === "delete") {
+				await item.delete(options);
+				return current;
 			}
-			if (!isStatus(error, PRECONDITION_FAILED)) {
+			const merged = { ...current, ...mutation.data };
+			const next = { ...merged, ...layout.stamp(model, merged) };
+			assertPartitionUnchanged(layout, model, current, next);
+			const { resource } = await item.replace<StoredAuthDocument>(next, options);
+			if (!resource) {
+				throw new Error(`Cosmos returned no document after updating ${model}.`);
+			}
+			return resource;
+		} catch (error) {
+			if (isCosmosStatus(error, NOT_FOUND)) {
+				return null;
+			}
+			if (!isCosmosStatus(error, PRECONDITION_FAILED)) {
 				throw error;
 			}
 		}
 	}
-	throw new Error(`Could not delete ${model} after repeated concurrent changes. Retry the operation.`);
+	throw new Error(`Could not ${mutation.type} ${model} after repeated concurrent changes. Retry the operation.`);
 }
 
 /**
@@ -564,8 +570,9 @@ export function cosmosAdapter(
 			},
 
 			async incrementOne({ model, where, increment, set }) {
+				let selected: StoredAuthDocument | undefined;
 				for (let attempt = 0; attempt < MAX_MUTATION_ATTEMPTS; attempt += 1) {
-					const stored = await readOne(layout, model, where);
+					const stored = await readOne(layout, model, where, selected);
 					if (stored === null) {
 						return null;
 					}
@@ -614,10 +621,11 @@ export function cosmosAdapter(
 							? asResult(toDocument(model, response.resource))
 							: null;
 					} catch (error) {
-						if (isStatus(error, PRECONDITION_FAILED)) {
+						if (isCosmosStatus(error, PRECONDITION_FAILED)) {
+							selected = stored;
 							continue;
 						}
-						if (isStatus(error, NOT_FOUND)) {
+						if (isCosmosStatus(error, NOT_FOUND)) {
 							return null;
 						}
 						throw error;
@@ -626,50 +634,21 @@ export function cosmosAdapter(
 				throw new Error(`Could not increment ${model} after repeated concurrent changes. Retry the operation.`);
 			},
 
-
 			async update({ model, where, update }) {
 				const stored = await readOne(layout, model, where);
 				if (stored === null) {
 					return null;
 				}
-				const merged = { ...stored, ...update };
-				const next = { ...merged, ...layout.stamp(model, merged) };
-				assertPartitionUnchanged(layout, model, stored, next);
-				const response = await layout
-					.container(model)
-					.item(stored.id, layout.partitionKeyOf(model, stored))
-					.replace<StoredAuthDocument>(next, {
-						accessCondition: { type: "IfMatch", condition: stored._etag },
-					});
-				if (!response.resource) {
-					return null;
-				}
-				return asResult(toDocument(model, response.resource));
+				const result = await mutateDocument(layout, model, where, stored, { type: "update", data: update });
+				return result === null ? null : asResult(toDocument(model, result));
 			},
 
 			async updateMany({ model, where, update }) {
-				const documents = await queryDocuments(
-					layout,
-					model,
-					{ where },
-				);
+				const documents = await queryDocuments(layout, model, { where });
 				let updated = 0;
 				for (const stored of documents) {
-					const merged = { ...stored, ...update };
-					const next = { ...merged, ...layout.stamp(model, merged) };
-					assertPartitionUnchanged(layout, model, stored, next);
-					try {
-						await layout
-							.container(model)
-							.item(stored.id, layout.partitionKeyOf(model, stored))
-							.replace(next, {
-								accessCondition: { type: "IfMatch", condition: stored._etag },
-							});
+					if (await mutateDocument(layout, model, where, stored, { type: "update", data: update })) {
 						updated += 1;
-					} catch (error) {
-						if (!isStatus(error, PRECONDITION_FAILED)) {
-							throw error;
-						}
 					}
 				}
 				return updated;
@@ -680,7 +659,7 @@ export function cosmosAdapter(
 				if (stored === null) {
 					return;
 				}
-				await deleteDocument(layout, model, where, stored);
+				await mutateDocument(layout, model, where, stored, { type: "delete" });
 			},
 
 			async deleteMany({ model, where }) {
@@ -691,7 +670,7 @@ export function cosmosAdapter(
 				);
 				let deleted = 0;
 				for (const stored of documents) {
-					if (await deleteDocument(layout, model, where, stored)) {
+					if (await mutateDocument(layout, model, where, stored, { type: "delete" })) {
 						deleted += 1;
 					}
 				}
@@ -715,7 +694,7 @@ export function cosmosAdapter(
 							accessCondition: { type: "IfMatch", condition: stored._etag },
 						});
 				} catch (error) {
-					if (isStatus(error, PRECONDITION_FAILED) || isStatus(error, NOT_FOUND)) {
+					if (isCosmosStatus(error, PRECONDITION_FAILED) || isCosmosStatus(error, NOT_FOUND)) {
 						return null;
 					}
 					throw error;
